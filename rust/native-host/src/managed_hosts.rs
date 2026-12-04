@@ -17,9 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::managed::{PersistFault, persist_rules_atomically};
-use crate::policy::{
-    DomainPayload, HostAddresses, Live, POLICY_BYTES_LIMIT, POLICY_RULE_LIMIT, compile_hosts_lines,
-};
+use crate::policy::{DomainPayload, HostAddresses, Live, POLICY_RULE_LIMIT, compile_hosts_lines};
 
 /// Largest hosts source the WebUI may replace. The API reads a replacement in
 /// one request body, so a larger file is not offered for editing.
@@ -40,21 +38,44 @@ pub(crate) struct ManagedHosts {
     pub(crate) reason: Option<String>,
     rules: Rc<Live<DomainPayload<HostAddresses>>>,
     fault: Cell<PersistFault>,
-    update: Arc<tokio::sync::Mutex<()>>,
+    /// The rule-source write lock of the source, shared with every owner of the
+    /// same file. `None` when the tag has no writable file at all.
+    update: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
 impl ManagedHosts {
+    /// Why this tag cannot be edited, or `None` when it can. This is the single
+    /// judgment behind both the management record and line recording.
+    fn ineligibility(inline: &[String], files: &[PathBuf]) -> Option<String> {
+        if !inline.is_empty() {
+            return Some("inline entries are configured".into());
+        }
+        if files.len() != 1 {
+            return Some(format!(
+                "requires one .txt file; {} files configured",
+                files.len()
+            ));
+        }
+        if !files[0]
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+        {
+            return Some("the file is not a .txt source".into());
+        }
+        match std::fs::metadata(&files[0]) {
+            Ok(metadata) if metadata.len() > MANAGED_HOSTS_MAX_BYTES as u64 => Some(format!(
+                "the file is larger than the {MANAGED_HOSTS_MAX_BYTES}-byte editable limit"
+            )),
+            Ok(_) => None,
+            Err(error) => Some(format!("cannot read the source file: {error}")),
+        }
+    }
+
     /// True when this tag may be edited, so its compiled payload records the
     /// source lines for `/show`. Checked before compiling so a large or
     /// inline-only hosts policy pays nothing.
     pub(crate) fn records_lines(inline: &[String], files: &[PathBuf]) -> bool {
-        inline.is_empty()
-            && files.len() == 1
-            && files[0]
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
-            && std::fs::metadata(&files[0])
-                .is_ok_and(|metadata| metadata.len() <= MANAGED_HOSTS_MAX_BYTES as u64)
+        Self::ineligibility(inline, files).is_none()
     }
 
     pub(crate) fn new(
@@ -62,38 +83,14 @@ impl ManagedHosts {
         files: &[PathBuf],
         rules: Rc<Live<DomainPayload<HostAddresses>>>,
     ) -> Self {
-        let reason = if !inline.is_empty() {
-            Some("inline entries are configured".into())
-        } else if files.len() != 1 {
-            Some(format!(
-                "requires one .txt file; {} files configured",
-                files.len()
-            ))
-        } else if !files[0]
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
-        {
-            Some("the file is not a .txt source".into())
-        } else {
-            None
-        };
+        let reason = Self::ineligibility(inline, files);
         // Write the actual source, preserving a declared symlink to it.
         let file = files
             .first()
             .map(|file| crate::managed_ip::actual_path(file));
-        let reason = reason.or_else(|| {
-            let size = file
-                .as_ref()
-                .and_then(|file| std::fs::metadata(file).ok())
-                .map(|metadata| metadata.len());
-            match size {
-                Some(size) if size > MANAGED_HOSTS_MAX_BYTES as u64 => Some(format!(
-                    "the file is larger than the {MANAGED_HOSTS_MAX_BYTES}-byte editable limit"
-                )),
-                _ => None,
-            }
-        });
-        let update = crate::rule_sources::write_lock(file.clone().unwrap_or_default());
+        let update = file
+            .as_ref()
+            .map(|file| crate::rule_sources::write_lock(file.clone()));
         Self {
             file,
             reason,
@@ -121,13 +118,15 @@ impl ManagedHosts {
     /// Compiles, persists and then publishes one complete candidate. An error
     /// leaves the file, the generation and the live rules unchanged.
     pub(crate) async fn replace(&self, values: Vec<String>) -> Result<usize, ReplaceError> {
-        let _lock = self.update.lock().await;
+        let _lock = match &self.update {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         let file = self
             .file
             .clone()
             .ok_or_else(|| ReplaceError::Failed("no writable file".into()))?;
         if values.len() > POLICY_RULE_LIMIT
-            || values.iter().map(String::len).sum::<usize>() > POLICY_BYTES_LIMIT
             || values.iter().map(|value| value.len() + 1).sum::<usize>() > MANAGED_HOSTS_MAX_BYTES
         {
             return Err(ReplaceError::Limits);
@@ -247,6 +246,19 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "keep.example 203.0.113.1\n"
+        );
+    }
+
+    #[test]
+    fn an_oversized_submission_is_rejected_before_anything_is_written() {
+        let (rules, set, file) = fixture("limits", &["a.example 192.0.2.1"]);
+        let oversized = "x".repeat(MANAGED_HOSTS_MAX_BYTES);
+        let error = block_on(set.replace(vec![oversized])).unwrap_err();
+        assert!(matches!(error, ReplaceError::Limits));
+        assert!(rules.get().lookup("a.example").is_some());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "a.example 192.0.2.1\n"
         );
     }
 

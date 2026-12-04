@@ -2291,6 +2291,7 @@ fn compile_definitions(
                         &path,
                         candidate_inputs.as_mut(),
                         record_lines,
+                        0,
                     )?));
                     hosts.push(crate::policy::HostsPolicyConfig {
                         tag: plugin.tag.clone(),
