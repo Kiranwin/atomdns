@@ -228,20 +228,22 @@ written back. `POST /plugins/<hosts tag>/post` accepts `{"values":[...]}` and
 replaces the whole list.
 
 Ineligible tags (inline `entries`, not exactly one `.txt` file, a file over
-4 MiB, or a source shared with another configuration reader) answer 400 with the
-reason on POST and remain fully served; `GET /api/v1/rules/hosts` lists every
-configured tag with `manageable`, `reason` and current `entries`. The request
-body cap for `/plugins/<tag>/post` is 4 MiB so the editable file fits in one
-body; other plugin routes keep the 1 MiB cap.
+4 MiB, or a source shared with another configuration reader) are not mounted:
+`show` and `post` answer 404, and the tag keeps serving queries. The listing
+endpoint carries the reason. `GET /api/v1/rules/hosts` lists every configured
+tag with `manageable`, `reason` and current `entries`. The request-body cap
+grows to 4 MiB only for a `post` to a tag listed in `config.hosts` with
+management, so the editable file fits in one body; every other plugin route
+keeps the 1 MiB cap.
 
 The candidate is compiled and persisted on the rule-build thread, then one
 synchronous handle swap publishes it: a reader that already took the old
 generation finishes on it, and a failure leaves file, generation and temporary
-file untouched. A rejected rule names its submitted line (`post[N]`, one-based)
-and nothing is written. Success survives restart because the file is the source;
-no new durability promise is added. Existing cache answers are not flushed: a
-hosts answer lives for its 10 s TTL, and an empty-family NOERROR+SOA answer for
-300 s.
+file untouched. A rejected rule names its submitted line (`post[N]`, one-based,
+only for a submitted list) and nothing is written. Success survives restart
+because the file is the source; no new durability promise is added. Existing
+cache answers are not flushed: a hosts answer lives for its 10 s TTL, and an
+empty-family NOERROR+SOA answer for 300 s.
 
 `rules.local.read`/`rules.local.manage` gate the routes, and the existing
 `ui_operations.local` flag now also becomes true when an eligible hosts tag
