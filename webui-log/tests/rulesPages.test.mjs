@@ -96,6 +96,9 @@ test('the hosts page edits one list per manageable tag and explains the rest', (
   assert.match(source, /item\.reason/)
   assert.match(source, /当前配置没有 hosts 插件/)
   assert.match(source, /supportsOperation\('rules\.local\.read'\)/)
+  // Tags come and go with configuration saves: the list is read again.
+  assert.match(source, /window\.addEventListener\('atomdns-log-refresh', load\)/)
+  assert.match(source, /removeEventListener\('atomdns-log-refresh', load\)/)
 })
 
 // ----- the shared list editor ----------------------------------------------------------
