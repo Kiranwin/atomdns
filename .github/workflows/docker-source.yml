@@ -65,6 +65,7 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           docker build \
+            --build-arg TARGETARCH=amd64 \
             --build-arg VERSION="${TAG}" \
             --build-arg VCS_REF="${GITHUB_SHA}" \
             -f docker/Dockerfile \
