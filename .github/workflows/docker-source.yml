@@ -1,0 +1,75 @@
+name: Docker image from source (fork)
+
+# Fork-only: builds the image from this branch's sources and publishes it to
+# ghcr.io/<owner>/atomdns, because docker-image.yml wraps the assets of an
+# upstream release (and the fresh-install config_rust.zip lives outside this
+# repository). The image carries the program and the WebUI package only, so a
+# container needs a configuration directory mounted or copied in; `atomdns
+# version` runs without one.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Image tag under ghcr.io/<owner>/atomdns
+        required: true
+        default: hosts-hot-edit
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    # Matches the release runner: the glibc program must keep running on hosts
+    # older than Debian 13.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@1.96.0
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: webui-log/package-lock.json
+      - name: Build the program from source
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          BUILD_VERSION="${TAG}" OUTPUT="${PWD}/release/atomdns" scripts/build-rust-native.sh
+          ./release/atomdns version
+      - name: Build the WebUI package
+        env:
+          UI_VERSION: ${{ inputs.tag }}
+        run: |
+          cd webui-log
+          npm ci --include=dev
+          npm run build:package
+          ls -l ../release/atomdns-webui.tar.gz
+      - name: Stage the image context
+        run: |
+          mkdir -p stage/bin/amd64 stage/assets
+          cp release/atomdns stage/bin/amd64/atomdns
+          cp release/atomdns-webui.tar.gz stage/assets/
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build, smoke-test and push
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          docker build \
+            --build-arg VERSION="${TAG}" \
+            --build-arg VCS_REF="${GITHUB_SHA}" \
+            -f docker/Dockerfile \
+            -t "${IMAGE}:${TAG}" stage
+          docker run --rm "${IMAGE}:${TAG}" version
+          docker push "${IMAGE}:${TAG}"
+      - name: Summary
+        run: echo "image=ghcr.io/${{ github.repository }}:${{ inputs.tag }}" >> "${GITHUB_STEP_SUMMARY}"
