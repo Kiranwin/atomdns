@@ -332,7 +332,8 @@ fn show_post_changes_both_query_matchers_and_retains_the_file() {
                 assert_eq!(rcode(dns).await, 0);
                 assert_eq!(http(api, "POST", "networks/post", "{").await.0, 400);
                 assert_eq!(http(api, "GET", "missing/show", "").await.0, 404);
-                assert_eq!(http(api, "GET", "hosts/show", "").await.0, 404);
+                // A `hosts` tag is its own route now; inline entries make it read-only.
+                assert_eq!(http(api, "GET", "hosts/show", "").await.0, 400);
                 let post = http(
                     api,
                     "POST",
