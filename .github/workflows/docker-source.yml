@@ -34,15 +34,18 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: webui-log/package-lock.json
+      - name: Resolve the build version
+        id: version
+        run: echo "value=${{ inputs.tag }}-${GITHUB_SHA::7}" >> "${GITHUB_OUTPUT}"
       - name: Build the program from source
         env:
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ steps.version.outputs.value }}
         run: |
           BUILD_VERSION="${TAG}" OUTPUT="${PWD}/release/atomdns" scripts/build-rust-native.sh
           ./release/atomdns version
       - name: Build the WebUI package
         env:
-          UI_VERSION: ${{ inputs.tag }}
+          UI_VERSION: ${{ steps.version.outputs.value }}
         run: |
           cd webui-log
           npm ci --include=dev
@@ -61,16 +64,24 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build, smoke-test and push
         env:
+          VERSION_TAG: ${{ steps.version.outputs.value }}
           TAG: ${{ inputs.tag }}
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          # The container replaces <config>/ui when its ui_version differs, so
+          # every build carries a version of its own; the requested tag stays a
+          # moving pointer to the newest build.
           docker build \
             --build-arg TARGETARCH=amd64 \
-            --build-arg VERSION="${TAG}" \
+            --build-arg VERSION="${VERSION_TAG}" \
             --build-arg VCS_REF="${GITHUB_SHA}" \
             -f docker/Dockerfile \
+            -t "${IMAGE}:${VERSION_TAG}" \
             -t "${IMAGE}:${TAG}" stage
-          docker run --rm "${IMAGE}:${TAG}" version
+          docker run --rm "${IMAGE}:${VERSION_TAG}" version
+          docker push "${IMAGE}:${VERSION_TAG}"
           docker push "${IMAGE}:${TAG}"
       - name: Summary
-        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}:${{ inputs.tag }}" >> "${GITHUB_STEP_SUMMARY}"
+        run: |
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}:${{ steps.version.outputs.value }}" >> "${GITHUB_STEP_SUMMARY}"
+          echo "moving=ghcr.io/${GITHUB_REPOSITORY,,}:${{ inputs.tag }}" >> "${GITHUB_STEP_SUMMARY}"
