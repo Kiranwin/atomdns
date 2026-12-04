@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import ListEditor from '../../components/rules/ListEditor.vue'
 import { getJSON } from '../../api/http'
 import { operationReason, supportsOperation } from '../../api/runtimeCapabilities'
@@ -14,7 +14,7 @@ const canRead = computed(() => supportsOperation('rules.local.read'))
 const manageable = computed(() => hosts.value.filter((item) => item.manageable))
 const blocked = computed(() => hosts.value.filter((item) => !item.manageable))
 
-onMounted(async () => {
+async function load() {
   if (!canRead.value) {
     loading.value = false
     return
@@ -22,13 +22,22 @@ onMounted(async () => {
   try {
     const payload = await getJSON('/api/v1/rules/hosts')
     hosts.value = Array.isArray(payload?.hosts) ? payload.hosts : []
+    error.value = ''
   } catch (failure) {
     if (failure.status === 404) error.value = '当前运行时不支持在线编辑 hosts 规则'
     else error.value = `读取失败: ${failure.message}`
   } finally {
     loading.value = false
   }
+}
+
+// A configuration save adds or removes tags; the list is read again, while the
+// editors of unchanged tags keep their own unpublished text.
+onMounted(() => {
+  load()
+  window.addEventListener('atomdns-log-refresh', load)
 })
+onBeforeUnmount(() => window.removeEventListener('atomdns-log-refresh', load))
 
 function tagTitle(tag) {
   return `hosts · ${tag}`
