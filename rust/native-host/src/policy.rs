@@ -214,7 +214,7 @@ pub(crate) fn compile_hosts_lines(
     values: &[String],
     path: &str,
 ) -> Result<CompiledHosts, ConfigError> {
-    let payload = hosts_with_inputs(values, &[], path, None, true)?;
+    let payload = hosts_with_inputs(values, &[], path, None, true, 1)?;
     Ok(CompiledHosts {
         matcher: payload.matcher,
         values: payload.values,
@@ -299,6 +299,9 @@ pub(crate) struct RuleBudget {
     /// When set, every non-empty source line is recorded before comment
     /// stripping, so an editable list can round-trip what the user wrote.
     lines: Option<Vec<String>>,
+    /// The number of the first inline entry in error locations: `0` keeps the
+    /// historical index, `1` matches how a submitted list is counted.
+    inline_line_base: usize,
 }
 impl RuleBudget {
     /// Records the trimmed source lines as they are read.
@@ -307,6 +310,11 @@ impl RuleBudget {
             lines: Some(Vec::new()),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn with_inline_line_base(mut self, base: usize) -> Self {
+        self.inline_line_base = base;
+        self
     }
 
     pub(crate) fn take_lines(&mut self) -> Vec<String> {
@@ -323,10 +331,9 @@ impl RuleBudget {
         mut consume: impl FnMut(&str, &str) -> Result<(), ConfigError>,
     ) -> Result<(), ConfigError> {
         for (index, line) in inline.iter().enumerate() {
-            // One-based: a submitted line is named as the reader counts it.
             self.line(
                 line.as_bytes(),
-                &format!("{path}[{}]", index + 1),
+                &format!("{path}[{}]", index + self.inline_line_base),
                 &mut consume,
             )?;
         }
@@ -459,6 +466,7 @@ pub(crate) fn domain_payload_with_inputs<T>(
     path: &str,
     inputs: Option<&mut crate::special_groups::CandidateInputSet>,
     record_lines: bool,
+    inline_line_base: usize,
     parse: impl Fn(&[&str], &str) -> Result<T, ConfigError>,
 ) -> Result<DomainPayload<T>, ConfigError> {
     let mut entries: Vec<(String, T)> = Vec::new();
@@ -467,7 +475,8 @@ pub(crate) fn domain_payload_with_inputs<T>(
         RuleBudget::recording()
     } else {
         RuleBudget::default()
-    };
+    }
+    .with_inline_line_base(inline_line_base);
     budget.load_with_inputs(inline, files, false, path, inputs, |line, location| {
         let fields: Vec<_> = line.split_whitespace().collect();
         let (kind, pattern) = fields[0].split_once(':').unwrap_or(("full", fields[0]));
@@ -512,6 +521,7 @@ pub(crate) fn hosts_with_inputs(
     path: &str,
     inputs: Option<&mut crate::special_groups::CandidateInputSet>,
     record_lines: bool,
+    inline_line_base: usize,
 ) -> Result<DomainPayload<HostAddresses>, ConfigError> {
     domain_payload_with_inputs(
         inline,
@@ -519,6 +529,7 @@ pub(crate) fn hosts_with_inputs(
         path,
         inputs,
         record_lines,
+        inline_line_base,
         |fields, location| {
             let mut result = HostAddresses {
                 ipv4: Vec::new(),
@@ -542,7 +553,7 @@ fn hosts(
     files: &[PathBuf],
     path: &str,
 ) -> Result<DomainPayload<HostAddresses>, ConfigError> {
-    hosts_with_inputs(inline, files, path, None, false)
+    hosts_with_inputs(inline, files, path, None, false, 0)
 }
 pub(crate) fn redirects_with_inputs(
     inline: &[String],
@@ -550,7 +561,7 @@ pub(crate) fn redirects_with_inputs(
     path: &str,
     inputs: Option<&mut crate::special_groups::CandidateInputSet>,
 ) -> Result<DomainPayload<String>, ConfigError> {
-    domain_payload_with_inputs(inline, files, path, inputs, false, |fields, location| {
+    domain_payload_with_inputs(inline, files, path, inputs, false, 0, |fields, location| {
         if fields.len() != 1 {
             return Err(ConfigError::new(
                 location,
@@ -1152,15 +1163,22 @@ mod wire_tests {
             "fixture",
             None,
             true,
+            0,
         )
         .unwrap();
         assert_eq!(
             payload.lines(),
             ["# managed by hand", "a.example 192.0.2.1 # office"]
         );
-        let silent =
-            hosts_with_inputs(&["a.example 192.0.2.1".into()], &[], "fixture", None, false)
-                .unwrap();
+        let silent = hosts_with_inputs(
+            &["a.example 192.0.2.1".into()],
+            &[],
+            "fixture",
+            None,
+            false,
+            0,
+        )
+        .unwrap();
         assert!(silent.lines().is_empty());
     }
     #[test]

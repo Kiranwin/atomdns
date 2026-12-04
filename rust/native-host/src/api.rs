@@ -568,10 +568,14 @@ async fn process_connection(
     external_ui: Arc<crate::external_ui::Registry>,
     shutdown: TransportCancellation,
 ) -> io::Result<()> {
+    let read_view = match &control {
+        Some(control) => Some(Rc::clone(&control.view().config)),
+        None => fixed.as_ref().map(|(config, _)| Rc::clone(config)),
+    };
     let request = tokio::select! {
         biased;
         () = shutdown.cancelled() => return Ok(()),
-        request = read_request(&mut stream) => match request {
+        request = read_request(&mut stream, read_view.as_deref()) => match request {
             Ok(Some(request)) => request,
             // The client closed before sending a complete request.
             Ok(None) => return Ok(()),
@@ -848,7 +852,10 @@ where
 
 /// Reads one complete request head and its declared body. Returns `None` when
 /// the peer closed first, and an error when the request is unusable.
-async fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
+async fn read_request(
+    stream: &mut TcpStream,
+    config: Option<&CompiledConfig>,
+) -> io::Result<Option<Request>> {
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 1024];
     let header_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -899,20 +906,27 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
         }
         (method.to_owned(), target.to_owned(), content_length)
     };
-    let body_limit = if matches!(
-        route(&target),
+    let body_limit = match route(&target) {
         Route::Plugin {
             action: "load_dump",
             ..
+        } => crate::cache_dump::MAX_COMPRESSED,
+        // Replacing a managed rule list sends the whole list in one body. Only
+        // a managed `hosts` source grows to the editable limit; every other
+        // plugin post keeps the ordinary bound.
+        Route::Plugin {
+            tag,
+            action: "post",
+        } if config.is_some_and(|config| {
+            config
+                .hosts
+                .iter()
+                .any(|policy| policy.tag == tag.as_ref() && policy.management.is_some())
+        }) =>
+        {
+            crate::managed_hosts::MANAGED_HOSTS_MAX_BYTES
         }
-    ) {
-        crate::cache_dump::MAX_COMPRESSED
-    } else if matches!(route(&target), Route::Plugin { action: "post", .. }) {
-        // A managed rule list is replaced whole; the hosts source is bounded
-        // by `MANAGED_HOSTS_MAX_BYTES` and the other lists by their own limits.
-        crate::managed_hosts::MANAGED_HOSTS_MAX_BYTES
-    } else {
-        MAX_BODY_BYTES
+        _ => MAX_BODY_BYTES,
     };
     if content_length > body_limit {
         return Err(io::Error::other("request body too large"));
@@ -1275,58 +1289,51 @@ async fn plugin_response(
             .and_then(|policy| policy.management.as_ref())
         {
             return Some(match (request.method.as_str(), action) {
-                ("GET", "show") => {
-                    if let Some(reason) = &set.reason {
-                        Response::error(400, &format!("hosts `{tag}` is not manageable: {reason}"))
-                    } else {
-                        Response::text(set.show())
+                ("GET", "show") if set.reason.is_none() => Response::text(set.show()),
+                ("POST", "post") if set.reason.is_none() => {
+                    let _readers = config.rule_sources.lock_file_readers().await;
+                    if set
+                        .file
+                        .as_ref()
+                        .is_some_and(|file| config.rule_sources.reads_file(file))
+                    {
+                        return Some(Response::error(
+                            400,
+                            &format!(
+                                "hosts `{tag}` is not manageable: the file is shared with other configuration readers"
+                            ),
+                        ));
+                    }
+                    // Match Go's permissive JSON object (unknown fields ignored).
+                    #[derive(Deserialize)]
+                    struct HostsPost {
+                        #[serde(default)]
+                        values: Option<Vec<String>>,
+                    }
+                    let payload = match serde_json::from_slice::<Option<HostsPost>>(&request.body) {
+                        Ok(payload) => payload
+                            .and_then(|payload| payload.values)
+                            .unwrap_or_default(),
+                        Err(_) => return Some(Response::error(400, "invalid JSON")),
+                    };
+                    match set.replace(payload).await {
+                        Ok(count) => Response::text(format!("hosts replaced with {count} entries")),
+                        Err(crate::managed_hosts::ReplaceError::Limits) => {
+                            Response::error(400, "hosts rule resource limit exceeded")
+                        }
+                        Err(crate::managed_hosts::ReplaceError::Invalid(error)) => {
+                            Response::error(400, &error)
+                        }
+                        Err(crate::managed_hosts::ReplaceError::Failed(error)) => {
+                            Response::error(500, &error)
+                        }
                     }
                 }
-                ("POST", "post") => {
-                    if let Some(reason) = &set.reason {
-                        Response::error(400, &format!("hosts `{tag}` is not manageable: {reason}"))
-                    } else {
-                        let _readers = config.rule_sources.lock_file_readers().await;
-                        if set
-                            .file
-                            .as_ref()
-                            .is_some_and(|file| config.rule_sources.reads_file(file))
-                        {
-                            return Some(Response::error(
-                                400,
-                                &format!(
-                                    "hosts `{tag}` is not manageable: the file is shared with other configuration readers"
-                                ),
-                            ));
-                        }
-                        // Match Go's permissive JSON object (unknown fields ignored).
-                        #[derive(Deserialize)]
-                        struct HostsPost {
-                            #[serde(default)]
-                            values: Option<Vec<String>>,
-                        }
-                        let payload =
-                            match serde_json::from_slice::<Option<HostsPost>>(&request.body) {
-                                Ok(payload) => payload
-                                    .and_then(|payload| payload.values)
-                                    .unwrap_or_default(),
-                                Err(_) => return Some(Response::error(400, "invalid JSON")),
-                            };
-                        match set.replace(payload).await {
-                            Ok(count) => {
-                                Response::text(format!("hosts replaced with {count} entries"))
-                            }
-                            Err(crate::managed_hosts::ReplaceError::Limits) => {
-                                Response::error(400, "hosts rule resource limit exceeded")
-                            }
-                            Err(crate::managed_hosts::ReplaceError::Invalid(error)) => {
-                                Response::error(400, &error)
-                            }
-                            Err(crate::managed_hosts::ReplaceError::Failed(error)) => {
-                                Response::error(500, &error)
-                            }
-                        }
-                    }
+                // An ineligible tag has no editable list: the route is not
+                // mounted, exactly as before this feature existed. The listing
+                // endpoint carries the reason.
+                (_, "show" | "post") if set.reason.is_some() => {
+                    Response::error(404, "404 page not found")
                 }
                 (_, "show" | "post") => Response::empty(405),
                 _ => Response::error(404, "404 page not found"),
@@ -3766,7 +3773,6 @@ fn capabilities(config: &CompiledConfig) -> serde_json::Value {
             "upstream": {"tags_get": true, "groups_get": true, "config_get": true, "runtime_get": true, "config_post": upstream_edit},
             "diversion_sources": {"list_get": enabled, "put": enabled, "delete": enabled},
             "manual_rules": {"show_get": true, "save_get": true, "post": enabled},
-            "hosts_rules": {"list_get": true},
             "cache_inventory_get": true,
             "metrics_get": true,
             "audit_v1": true,
@@ -4527,6 +4533,17 @@ mod tests {
                 fs::read_to_string(dir.join("hosts.txt")).unwrap(),
                 "b.example 198.51.100.2\n# note\n"
             );
+            // The 4 MiB body cap belongs to a managed hosts post: a body over
+            // the generic 1 MiB limit is read whole and compiled.
+            let filler = vec!["# note"; 200_000];
+            let body = serde_json::json!({ "values": filler }).to_string();
+            let (status, message) = call(address, "POST", "/plugins/local/post", &body).await;
+            assert_eq!(status, 200, "{message}");
+            assert_eq!(message, "hosts replaced with 0 entries");
+            // Any other plugin post is refused at 1 MiB, before routing.
+            let body = serde_json::json!({ "values": ["x".repeat(2 * 1024 * 1024)] }).to_string();
+            let (status, _) = call(address, "POST", "/plugins/not_a_hosts/post", &body).await;
+            assert_eq!(status, 413);
             drop(updates);
             lifecycle_shutdown.cancel();
             shutdown.cancel();
